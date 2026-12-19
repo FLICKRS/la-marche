@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Traceur de Couloirs — Hôpital</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .stats {
+      display: flex;
+      gap: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stats span b { color: var(--accent); }
+    #canvas-wrap {
+      flex: 1;
+      position: relative;
+      background: radial-gradient(circle at center, #162238 0%, #0b1120 100%);
+      overflow: hidden;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .overlay-badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .controls {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    button {
+      flex: 1;
+      min-width: 72px;
+      padding: 10px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:active { transform: scale(0.97); }
+    .btn-primary { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+    .btn-green { background: var(--green); color: #052e16; border-color: var(--green); }
+    .btn-red { background: var(--red); color: #fff; border-color: var(--red); }
+    .btn-amber { background: var(--amber); color: #1c1917; border-color: var(--amber); }
+    .btn-active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; color: var(--accent); }
+    .tag-btn { padding: 8px 6px; font-size: 11px; background: #172554; border-color: #1e40af; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="stats">
+    <span>Cap: <b id="ui-heading">0°</b></span>
+    <span>Pas: <b id="ui-steps">0</b></span>
+    <span>Points: <b id="ui-tags">0</b></span>
+  </div>
+  <button id="btn-snap" class="btn-active" style="flex:0; padding:6px 10px; min-width:auto;">Snap 90°: ON</button>
+</header>
+
+<div id="canvas-wrap">
+  <canvas id="map"></canvas>
+  <div class="overlay-badge" id="ui-status">En attente — Appuie sur Démarrer</div>
+</div>
+
+<div class="controls">
+  <!-- Contrôles principaux -->
+  <div class="row">
+    <button id="btn-start" class="btn-green">▶ Démarrer</button>
+    <button id="btn-step" class="btn-primary">+1 Pas</button>
+    <button id="btn-undo">↶ Annuler</button>
+    <button id="btn-reset" class="btn-red">Reset</button>
+  </div>
+
+  <!-- Repères rapides -->
+  <div class="row">
+    <button class="tag-btn" data-tag="PORTE">🚪 Porte</button>
+    <button class="tag-btn" data-tag="URGENCES">🚑 Urgences</button>
+    <button class="tag-btn" data-tag="TRIAGE">📋 Triage</button>
+    <button class="tag-btn" data-tag="BOX">🛏️ Box</button>
+    <button class="tag-btn" data-tag="RADIO">☢️ Radio</button>
+    <button class="tag-btn" data-tag="ASCENSEUR">🛗 Ascens.</button>
+    <button class="tag-btn" id="btn-custom-tag">✏️ Autre</button>
+  </div>
+
+  <!-- Export -->
+  <div class="row">
+    <button id="btn-export-json" class="btn-amber">⬇ Export JSON (Phaser)</button>
+    <button id="btn-export-svg">⬇ Export SVG (Tiled)</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('map');
+  const ctx = canvas.getContext('2d');
+
+  // État du traceur
+  const STEP_METERS = 0.72; // Longueur moyenne d'un pas (en mètres)
+  let running = false;
+  let snap90 = true;
+  let rawHeading = 0;       // 0 = Nord, 90 = Est, 180 = Sud, 270 = Ouest
+  let baseHeading = null;   // Calibrage initial pour que "tout droit" = haut de l'écran
+  let pos = { x: 0, y: 0 }; // En mètres
+  let steps = 0;
+
+  let path = [{ x: 0, y: 0, step: 0 }];
+  let tags = [];
+
+  // Détection de pas (accéléromètre)
+  let lastStepTime = 0;
+  const STEP_THRESHOLD = 11.8; // m/s² (gravité ~9.8 + pic de pas)
+  const STEP_COOLDOWN = 380;   // ms minimum entre deux pas
+
+  // UI refs
+  const uiHeading = document.getElementById('ui-heading');
+  const uiSteps = document.getElementById('ui-steps');
+  const uiTags = document.getElementById('ui-tags');
+  const uiStatus = document.getElementById('ui-status');
+  const btnStart = document.getElementById('btn-start');
+  const btnSnap = document.getElementById('btn-snap');
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+  window.addEventListener('resize', resize);
+
+  function getEffectiveHeading() {
+    let rel = baseHeading !== null ? (rawHeading - baseHeading + 360) % 360 : rawHeading;
+    if (snap90) {
+      rel = Math.round(rel / 90) * 90 % 360;
+    }
+    return rel;
+  }
+
+  function addStep() {
+    const deg = getEffectiveHeading();
+    const rad = (deg * Math.PI) / 180;
+    // 0° = vers le haut (-Y), 90° = vers la droite (+X)
+    pos.x = +(pos.x + Math.sin(rad) * STEP_METERS).toFixed(2);
+    pos.y = +(pos.y - Math.cos(rad) * STEP_METERS).toFixed(2);
+    steps++;
+    path.push({ x: pos.x, y: pos.y, step: steps, heading: deg });
+    updateUI();
+    draw();
+  }
+
+  function addTag(label) {
+    const count = tags.filter(t => t.label.startsWith(label)).length + 1;
+    const id = `${label}_${count}`;
+    tags.push({
+      id,
+      label: count > 1 ? `${label} ${count}` : label,
+      x: pos.x,
+      y: pos.y,
+      step: steps
+    });
+    updateUI();
+    draw();
+    uiStatus.textContent = `Repère ajouté : ${id}`;
+  }
+
+  function updateUI() {
+    uiHeading.textContent = `${Math.round(getEffectiveHeading())}°`;
+    uiSteps.textContent = steps;
+    uiTags.textContent = tags.length;
+  }
+
+  // Capteur boussole
+  function onOrientation(e) {
+    if (typeof e.webkitCompassHeading === 'number') {
+      rawHeading = e.webkitCompassHeading; // iOS
+    } else if (typeof e.alpha === 'number') {
+      rawHeading = (360 - e.alpha) % 360;  // Android
+    }
+    if (running && baseHeading === null) {
+      baseHeading = rawHeading;
+    }
+    updateUI();
+    draw();
+  }
+
+  // Capteur pas (accéléromètre)
+  function onMotion(e) {
+    if (!running) return;
+    const acc = e.accelerationIncludingGravity;
+    if (!acc) return;
+    const mag = Math.hypot(acc.x || 0, acc.y || 0, acc.z || 0);
+    const now = Date.now();
+    if (mag > STEP_THRESHOLD && now - lastStepTime > STEP_COOLDOWN) {
+      lastStepTime = now;
+      addStep();
+    }
+  }
+
+  async function toggleStart() {
+    if (running) {
+      running = false;
+      btnStart.textContent = '▶ Reprendre';
+      btnStart.className = 'btn-green';
+      uiStatus.textContent = 'En pause';
+      return;
+    }
+
+    // Demande de permission iOS 13+
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        await DeviceOrientationEvent.requestPermission();
+      }
+      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+        await DeviceMotionEvent.requestPermission();
+      }
+    } catch (err) {
+      uiStatus.textContent = 'Capteurs refusés — utilise "+1 Pas"';
+    }
+
+    window.addEventListener('deviceorientation', onOrientation);
+    window.addEventListener('devicemotion', onMotion);
+
+    running = true;
+    btnStart.textContent = '⏸ Pause';
+    btnStart.className = 'btn-amber';
+    uiStatus.textContent = 'Enregistrement actif — Marche normalement';
+  }
+
+  // Rendu 2D auto-centré
+  function draw() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    ctx.clearRect(0, 0, w, h);
+
+    // Calcul de la bounding box pour auto-zoom
+    let minX = -5, maxX = 5, minY = -5, maxY = 5;
+    for (const p of path) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const pad = 4;
+    const spanX = (maxX - minX) + pad * 2;
+    const spanY = (maxY - minY) + pad * 2;
+    const scale = Math.min(w / spanX, h / spanY);
+    const cx = w / 2 - ((minX + maxX) / 2) * scale;
+    const cy = h / 2 - ((minY + maxY) / 2) * scale;
+
+    const toScreen = (pt) => ({ x: cx + pt.x * scale, y: cy + pt.y * scale });
+
+    // Grille 2m x 2m
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.lineWidth = 1;
+    const gridStep = 2;
+    for (let gx = Math.floor(minX - pad); gx <= Math.ceil(maxX + pad); gx += gridStep) {
+      const sx = cx + gx * scale;
+      ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, h); ctx.stroke();
+    }
+    for (let gy = Math.floor(minY - pad); gy <= Math.ceil(maxY + pad); gy += gridStep) {
+      const sy = cy + gy * scale;
+      ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(w, sy); ctx.stroke();
+    }
+
+    // Tracé des couloirs
+    if (path.length > 1) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = Math.max(4, scale * 0.45);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      const first = toScreen(path[0]);
+      ctx.moveTo(first.x, first.y);
+      for (let i = 1; i < path.length; i++) {
+        const pt = toScreen(path[i]);
+        ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.stroke();
+    }
+
+    // Point de départ
+    const startPt = toScreen(path[0]);
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.arc(startPt.x, startPt.y, 6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Repères (tags)
+    for (const t of tags) {
+      const pt = toScreen(t);
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText(t.label, pt.x + 10, pt.y + 4);
+    }
+
+    // Position actuelle + flèche de direction
+    const cur = toScreen(pos);
+    const rad = (getEffectiveHeading() * Math.PI) / 180;
+    ctx.save();
+    ctx.translate(cur.x, cur.y);
+    ctx.rotate(rad);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(0, -12);
+    ctx.lineTo(8, 8);
+    ctx.lineTo(0, 4);
+    ctx.lineTo(-8, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Exports
+  function downloadFile(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  document.getElementById('btn-export-json').addEventListener('click', () => {
+    const PX_PER_METER = 48; // Échelle standard Phaser 3
+    const data = {
+      hospital: 'Hopital_Moulay_Youssef',
+      exportedAt: new Date().toISOString(),
+      pxPerMeter: PX_PER_METER,
+      totalSteps: steps,
+      waypoints: tags.map(t => ({
+        id: t.id,
+        label: t.label,
+        meters: { x: t.x, y: t.y },
+        px: { x: Math.round(t.x * PX_PER_METER), y: Math.round(t.y * PX_PER_METER) }
+      })),
+      pathMeters: path
+    };
+    downloadFile('moulay_youssef_trace.json', JSON.stringify(data, null, 2), 'application/json');
+  });
+
+  document.getElementById('btn-export-svg').addEventListener('click', () => {
+    const scale = 32;
+    let minX = 0, maxX = 0, minY = 0, maxY = 0;
+    for (const p of path) {
+      minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+      minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+    }
+    const pad = 3;
+    const vbX = (minX - pad) * scale;
+    const vbY = (minY - pad) * scale;
+    const vbW = (maxX - minX + pad * 2) * scale;
+    const vbH = (maxY - minY + pad * 2) * scale;
+
+    const pts = path.map(p => `${(p.x * scale).toFixed(1)},${(p.y * scale).toFixed(1)}`).join(' ');
+    const tagSvg = tags.map(t => `
+      <circle cx="${(t.x * scale).toFixed(1)}" cy="${(t.y * scale).toFixed(1)}" r="6" fill="#f59e0b"/>
+      <text x="${(t.x * scale + 9).toFixed(1)}" y="${(t.y * scale + 4).toFixed(1)}" fill="#0f172a" font-family="sans-serif" font-size="12" font-weight="bold">${t.label}</text>
+    `).join('');
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vbX} ${vbY} ${vbW} ${vbH}">
+      <rect x="${vbX}" y="${vbY}" width="${vbW}" height="${vbH}" fill="#ffffff"/>
+      <polyline points="${pts}" fill="none" stroke="#0284c7" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+      ${tagSvg}
+    </svg>`;
+    downloadFile('moulay_youssef_plan.svg', svg, 'image/svg+xml');
+  });
+
+  // Événements boutons
+  btnStart.addEventListener('click', toggleStart);
+  document.getElementById('btn-step').addEventListener('click', addStep);
+  document.getElementById('btn-undo').addEventListener('click', () => {
+    if (path.length > 1) {
+      path.pop();
+      const last = path[path.length - 1];
+      pos = { x: last.x, y: last.y };
+      steps = last.step;
+      updateUI();
+      draw();
+    }
+  });
+  document.getElementById('btn-reset').addEventListener('click', () => {
+    if (!confirm('Réinitialiser le tracé ?')) return;
+    pos = { x: 0, y: 0 };
+    steps = 0;
+    baseHeading = null;
+    path = [{ x: 0, y: 0, step: 0 }];
+    tags = [];
+    updateUI();
+    draw();
+  });
+  btnSnap.addEventListener('click', () => {
+    snap90 = !snap90;
+    btnSnap.textContent = `Snap 90°: ${snap90 ? 'ON' : 'OFF'}`;
+    btnSnap.classList.toggle('btn-active', snap90);
+    updateUI();
+    draw();
+  });
+
+  document.querySelectorAll('.tag-btn[data-tag]').forEach(btn => {
+    btn.addEventListener('click', () => addTag(btn.dataset.tag));
+  });
+  document.getElementById('btn-custom-tag').addEventListener('click', () => {
+    const name = prompt('Nom du repère (ex: DECHOCAGE, SALLE_GARDE) :');
+    if (name && name.trim()) addTag(name.trim().toUpperCase());
+  });
+
+  resize();
+})();
+</script>
+</body>
+</html>
